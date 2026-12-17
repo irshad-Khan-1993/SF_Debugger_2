@@ -989,6 +989,42 @@ function highlightText(raw, searchLower) {
     return out + escapeHtml(s.slice(pos));
 }
 
+const SF_ID_CANDIDATE_REGEX = /\b([a-zA-Z0-9]{15}|[a-zA-Z0-9]{18})\b/g;
+
+function isValidSalesforceId(str) {
+    if (!str || (str.length !== 15 && str.length !== 18)) return false;
+    // Key prefix (first 3 chars) in Salesforce always contains at least one digit
+    if (!/^(?=.*[0-9])[a-zA-Z0-9]{3}/.test(str)) return false;
+    // Require at least 3 digits total to avoid false positives on 15/18-char identifiers
+    const digits = str.match(/[0-9]/g);
+    return Boolean(digits && digits.length >= 3);
+}
+
+function highlightTextWithRecordLinks(raw, searchLower) {
+    const s = String(raw === null || raw === undefined ? '' : raw);
+    if (!s) return '';
+    SF_ID_CANDIDATE_REGEX.lastIndex = 0;
+    let match;
+    let out = '';
+    let lastIndex = 0;
+    while ((match = SF_ID_CANDIDATE_REGEX.exec(s)) !== null) {
+        const idStr = match[1];
+        if (!isValidSalesforceId(idStr)) continue;
+        if (match.index > lastIndex) {
+            out += highlightText(s.slice(lastIndex, match.index), searchLower);
+        }
+        out += `<span class="sf_record_link" role="link" tabindex="0" data-record-id="${escapeHtml(idStr)}" title="Open ${escapeHtml(idStr)} in Salesforce">${highlightText(idStr, searchLower)}</span>`;
+        lastIndex = match.index + idStr.length;
+    }
+    if (lastIndex === 0) {
+        return highlightText(s, searchLower);
+    }
+    if (lastIndex < s.length) {
+        out += highlightText(s.slice(lastIndex), searchLower);
+    }
+    return out;
+}
+
 function authHeaders(extra) {
     const h = new Headers();
     h.append('Authorization', 'Bearer ' + sessionId);
@@ -4760,7 +4796,7 @@ function renderApexNodeToHtml(node, depth, isRoot, searchLower) {
         const escaped = highlightText(strVal, searchLower);
 
         if (node.type === 'id') {
-            return `<span class="sf_val sf_val_id" title="Salesforce ID">"${escaped}"</span>`;
+            return `<span class="sf_val sf_val_id">"<span class="sf_record_link" role="link" tabindex="0" data-record-id="${escapeHtml(strVal)}" title="Open ${escapeHtml(strVal)} in Salesforce">${escaped}</span>"</span>`;
         }
         if (node.type === 'boolean') {
             return `<span class="sf_val sf_val_bool">${escaped}</span>`;
@@ -6612,10 +6648,11 @@ async function loadOrgApexClasses() {
 function formatApexLogLine(rawText, searchLower) {
     if (!rawText || typeof rawText !== 'string') return '';
 
-    // Fast path: If no search term is active and line has no Apex class or method identifiers, escape and return immediately
+    // Fast path: If no search term is active and line has no Apex class, method, or Salesforce ID indicators, escape and return immediately
     if (!searchLower) {
         const orgRe = getCachedOrgClassesRegex();
-        const hasApexIndicators = rawText.includes('METHOD_') || rawText.includes('CONSTRUCTOR_') || rawText.includes('01p') || rawText.includes('01q') || rawText.includes('Class.') || (orgRe && orgRe.test(rawText));
+        const hasPotentialId = /\b[a-zA-Z0-9]{15}(?:[a-zA-Z0-9]{3})?\b/.test(rawText);
+        const hasApexIndicators = hasPotentialId || rawText.includes('METHOD_') || rawText.includes('CONSTRUCTOR_') || rawText.includes('01p') || rawText.includes('01q') || rawText.includes('Class.') || (orgRe && orgRe.test(rawText));
         if (!hasApexIndicators) {
             return escapeHtml(rawText);
         }
@@ -6638,7 +6675,7 @@ function formatApexLogLine(rawText, searchLower) {
 
         if (isSystemCall) {
             // Requirement 3: System / Salesforce methods should NOT be highlighted / colored
-            return highlightText(rawText, searchLower);
+            return highlightTextWithRecordLinks(rawText, searchLower);
         }
 
         // Custom Apex method or constructor
@@ -6676,8 +6713,8 @@ function formatApexLogLine(rawText, searchLower) {
                 memberHtml = `<span class="apex_method_name" data-class="${escapeHtml(mainClassName)}" data-id="${escapeHtml(classId)}" data-member="${escapeHtml(memberName)}" title="Apex Method: ${escapeHtml(memberName)}">${highlightText(memberName, searchLower)}</span>`;
             }
 
-            const prefixHtml = `${highlightText(event, searchLower)}|${highlightText(lineInfo, searchLower)}|${highlightText(classId, searchLower)}|`;
-            const paramsHtml = params ? highlightText(params, searchLower) : '';
+            const prefixHtml = `${highlightText(event, searchLower)}|${highlightText(lineInfo, searchLower)}|${highlightTextWithRecordLinks(classId, searchLower)}|`;
+            const paramsHtml = params ? highlightTextWithRecordLinks(params, searchLower) : '';
 
             return `${prefixHtml}${classHtml}.${memberHtml}${paramsHtml}`;
         }
@@ -6708,7 +6745,7 @@ function formatApexLogLine(rawText, searchLower) {
         const initCall = constrMatch[4];
         const targetClass = constrMatch[5];
 
-        const prefixHtml = `${highlightText(event, searchLower)}|${highlightText(lineInfo, searchLower)}|${highlightText(classId, searchLower)}|`;
+        const prefixHtml = `${highlightText(event, searchLower)}|${highlightText(lineInfo, searchLower)}|${highlightTextWithRecordLinks(classId, searchLower)}|`;
         const initParts = initCall.match(/^(<init>)(\(.*?\))?$/);
         let initHtml = '';
         if (initParts) {
@@ -6723,12 +6760,12 @@ function formatApexLogLine(rawText, searchLower) {
 
     // 4. Check for system constructor/method events (e.g. SYSTEM_METHOD_ENTRY, SYSTEM_CONSTRUCTOR_ENTRY)
     if (/^SYSTEM_/i.test(rawText)) {
-        return highlightText(rawText, searchLower);
+        return highlightTextWithRecordLinks(rawText, searchLower);
     }
 
     // 5. Default: fallback to scanning verified org Apex classes in other lines
     if (orgApexClassesMap.size === 0 && !rawText.includes('Class.') && !rawText.includes('01p') && !rawText.includes('01q')) {
-        return highlightText(rawText, searchLower);
+        return highlightTextWithRecordLinks(rawText, searchLower);
     }
 
     // Preserves existing HTML tags and matches only registered Apex classes or Class./01p prefixes!
@@ -6769,7 +6806,7 @@ function formatApexLogLine(rawText, searchLower) {
             return highlightText(standaloneWord, searchLower);
         }
 
-        return highlightText(m, searchLower);
+        return highlightTextWithRecordLinks(m, searchLower);
     });
 }
 
@@ -7172,4 +7209,24 @@ $(document).on('click', '.btn_modal_open_sf', function () {
     }
     const sfUrl = `${baseUrl}/${currentLoadedApexRecord.Id}`;
     window.open(sfUrl, '_blank');
+});
+
+$(document).on('click', '.sf_record_link', function (e) {
+    e.preventDefault();
+    e.stopPropagation();
+    const recordId = $(this).attr('data-record-id');
+    if (!recordId || !baseUrl) {
+        $('.snackbar').text('Salesforce org URL not available.');
+        showToast();
+        return;
+    }
+    const sfUrl = `${baseUrl}/${recordId}`;
+    window.open(sfUrl, '_blank');
+});
+
+$(document).on('keydown', '.sf_record_link', function (e) {
+    if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        $(this).click();
+    }
 });
